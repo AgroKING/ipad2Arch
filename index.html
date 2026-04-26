@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<title>ipad2Arch</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box}
+  html,body{width:100%;height:100%;overflow:hidden;background:#0a0a0a;touch-action:none;-webkit-user-select:none;user-select:none}
+  canvas{display:block;width:100%;height:100%;cursor:crosshair}
+  #status{position:fixed;top:12px;left:12px;font:600 13px/1 -apple-system,sans-serif;color:#888;pointer-events:none;z-index:10;transition:color .3s}
+  #status.c{color:#4f4}
+  #status.e{color:#f44}
+  #penToggle{position:fixed;top:12px;right:12px;z-index:20;border:1px solid rgba(255,255,255,.14);background:rgba(20,20,20,.86);color:#ddd;padding:10px 14px;font:600 13px/1 -apple-system,sans-serif;border-radius:8px;-webkit-appearance:none;appearance:none}
+  #penToggle.off{background:rgba(70,24,24,.92);color:#ffb3b3}
+  #coords{position:fixed;bottom:12px;right:12px;font:500 11px/1.3 monospace;color:#555;pointer-events:none;z-index:10;text-align:right}
+</style>
+</head>
+<body>
+<div id="status">connecting…</div>
+<button id="penToggle" type="button">Pen: on</button>
+<div id="coords"></div>
+<canvas id="canvas"></canvas>
+<script>
+(()=>{
+"use strict";
+const canvas=document.getElementById("canvas"),ctx=canvas.getContext("2d"),st=document.getElementById("status"),co=document.getElementById("coords"),penToggle=document.getElementById("penToggle");
+let W,H;
+function resize(){W=window.innerWidth;H=window.innerHeight;const d=window.devicePixelRatio||1;canvas.width=W*d;canvas.height=H*d;ctx.setTransform(d,0,0,d,0,0)}
+window.addEventListener("resize",resize);resize();
+
+let drawing=false,lx=0,ly=0;
+let penEnabled=true;
+let penBlockedUntil=0;
+let activePenPointerId=null;
+function drawStroke(x,y,p){if(!drawing)return;ctx.beginPath();ctx.moveTo(lx,ly);ctx.lineTo(x,y);ctx.strokeStyle=`rgba(100,200,255,${.3+p*.7})`;ctx.lineWidth=1+p*4;ctx.lineCap="round";ctx.stroke();lx=x;ly=y}
+
+let clearTimer = null;
+function scheduleClear() {
+  clearTimeout(clearTimer);
+  clearTimer = setTimeout(() => {
+    ctx.save();
+    ctx.setTransform(1, 0, 0, 1, 0, 0);
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    ctx.restore();
+  }, 3000);
+}
+
+// WebSocket — binary: [type:u8, x:f32, y:f32, p:f32, tx:f32, ty:f32] = 21 bytes
+let ws=null;
+const buf=new ArrayBuffer(21),v=new DataView(buf);
+function connect(){const proto=location.protocol==="https:"?"wss:":"ws:";ws=new WebSocket(`${proto}//${location.host}`);ws.binaryType="arraybuffer";ws.onopen=()=>{st.textContent="● connected";st.className="c"};ws.onclose=()=>{st.textContent="○ disconnected";st.className="e";setTimeout(connect,2000)};ws.onerror=()=>ws.close()}
+function send(t,x,y,p,tx,ty){if(!ws||ws.readyState!==1)return;v.setUint8(0,t);v.setFloat32(1,x,true);v.setFloat32(5,y,true);v.setFloat32(9,p,true);v.setFloat32(13,tx,true);v.setFloat32(17,ty,true);ws.send(buf)}
+function sendReset(){send(7,0,0,0,0,0)}
+function sendHardReset(){send(8,0,0,0,0,0)}
+
+function getPressure(e) {
+  return e.pressure > 0 ? e.pressure : 1.0;
+}
+
+function updatePenToggle() {
+  penToggle.textContent = `Pen: ${penEnabled ? "on" : "off"}`;
+  penToggle.classList.toggle("off", !penEnabled);
+}
+
+function penAllowed() {
+  return penEnabled && performance.now() >= penBlockedUntil;
+}
+
+function resetTouchAnchors() {
+  touchState.lastScrollX = null;
+  touchState.lastScrollY = null;
+}
+
+function clearTouchState() {
+  touchState.pointers.clear();
+  touchState.tapPossible = false;
+  touchState.lastMouseX = null;
+  touchState.lastMouseY = null;
+  resetTouchAnchors();
+}
+
+function blockPen(ms=0) {
+  penBlockedUntil = performance.now() + ms;
+  releasePen();
+  sendReset();
+}
+
+// PENCIL AND TOUCH SCROLL/MOUSE
+let touchState = {
+  pointers: new Map(),
+  lastScrollX: null,
+  lastScrollY: null,
+  lastMouseX: null,
+  lastMouseY: null,
+  tapPossible: false,
+  downTime: 0,
+  startX: 0,
+  startY: 0
+};
+
+function beginTrackpadTouch(x, y) {
+  touchState.tapPossible = true;
+  touchState.downTime = Date.now();
+  touchState.startX = x;
+  touchState.startY = y;
+  touchState.lastMouseX = x;
+  touchState.lastMouseY = y;
+}
+
+function updateTrackpadTouch(x, y) {
+  if (touchState.lastMouseX === null || touchState.lastMouseY === null) {
+    beginTrackpadTouch(x, y);
+    return;
+  }
+  let dx = x - touchState.lastMouseX;
+  let dy = y - touchState.lastMouseY;
+  touchState.lastMouseX = x;
+  touchState.lastMouseY = y;
+  if (Math.abs(x - touchState.startX) > 5 || Math.abs(y - touchState.startY) > 5) touchState.tapPossible = false;
+  if (dx !== 0 || dy !== 0) send(4, dx * 1.5, dy * 1.5, 0, 0, 0);
+}
+
+function updateScrollTouches(touches) {
+  let cx = (touches[0].clientX + touches[1].clientX) / 2;
+  let cy = (touches[0].clientY + touches[1].clientY) / 2;
+  if (touchState.lastScrollX === null) {
+    touchState.lastScrollX = cx;
+    touchState.lastScrollY = cy;
+    return;
+  }
+  let dx = cx - touchState.lastScrollX;
+  let dy = cy - touchState.lastScrollY;
+  let threshold = 5;
+  let sx = 0, sy = 0;
+  if (Math.abs(dx) >= threshold) {
+    sx = Math.trunc(dx / threshold);
+    touchState.lastScrollX += sx * threshold;
+  }
+  if (Math.abs(dy) >= threshold) {
+    sy = Math.trunc(dy / threshold);
+    touchState.lastScrollY += sy * threshold;
+  }
+  if (sx !== 0 || sy !== 0) send(3, sx, -sy, 0, 0, 0);
+}
+
+function finishTrackpadTouch() {
+  if (touchState.tapPossible && Date.now() - touchState.downTime < 250) {
+    send(5, 0, 0, 0, 0, 0);
+    setTimeout(() => send(6, 0, 0, 0, 0, 0), 30);
+  }
+  touchState.tapPossible = false;
+  touchState.lastMouseX = null;
+  touchState.lastMouseY = null;
+  resetTouchAnchors();
+}
+
+penToggle.addEventListener("click",()=>{
+  penEnabled = !penEnabled;
+  if (!penEnabled) {
+    clearTouchState();
+    penBlockedUntil = performance.now() + 24 * 60 * 60 * 1000;
+    releasePen();
+    sendHardReset();
+  }
+  else {
+    penBlockedUntil = 0;
+    clearTouchState();
+  }
+  updatePenToggle();
+});
+updatePenToggle();
+
+canvas.addEventListener("pointerdown",(e)=>{
+  if(e.pointerType==="pen"){
+    if (!penAllowed()) return;
+    e.preventDefault();
+    activePenPointerId=e.pointerId;
+    canvas.setPointerCapture(e.pointerId);
+    drawing=true;
+    lx=e.clientX;
+    ly=e.clientY;
+    scheduleClear();
+    send(0,e.clientX/W,e.clientY/H,getPressure(e),e.tiltX||0,e.tiltY||0);
+  } else if (e.pointerType==="touch") {
+    if (!penEnabled) return;
+    blockPen(120);
+    touchState.pointers.set(e.pointerId, e);
+    if (touchState.pointers.size === 1) beginTrackpadTouch(e.clientX, e.clientY);
+    else {
+      touchState.tapPossible = false;
+      updateScrollTouches(Array.from(touchState.pointers.values()));
+    }
+  }
+});
+
+canvas.addEventListener("pointermove",(e)=>{
+  if(e.pointerType==="pen"){
+    if (!penAllowed()) {
+      releasePen(e);
+      return;
+    }
+    if (drawing && (e.pressure === 0 || e.buttons === 0)) {
+      releasePen(e);
+      return;
+    }
+    if (!drawing) return;
+    e.preventDefault();
+    let events = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+    for (let ce of events) {
+      send(1, ce.clientX/W, ce.clientY/H, getPressure(ce), ce.tiltX||0, ce.tiltY||0);
+      drawStroke(ce.clientX, ce.clientY, getPressure(ce));
+      lx = ce.clientX;
+      ly = ce.clientY;
+    }
+    co.textContent=`${(e.clientX/W).toFixed(3)}, ${(e.clientY/H).toFixed(3)}\np: ${getPressure(e).toFixed(2)}`;
+    scheduleClear();
+  } else if (e.pointerType==="touch") {
+    if (!penEnabled) return;
+    blockPen(120);
+    if (!touchState.pointers.has(e.pointerId)) return;
+    touchState.pointers.set(e.pointerId, e);
+    if (touchState.pointers.size === 1) updateTrackpadTouch(e.clientX, e.clientY);
+    else if (touchState.pointers.size === 2) updateScrollTouches(Array.from(touchState.pointers.values()));
+  }
+});
+
+function releasePen(e) {
+  const pointerId = e ? e.pointerId : activePenPointerId;
+  if (pointerId !== null && canvas.hasPointerCapture(pointerId)) canvas.releasePointerCapture(pointerId);
+  activePenPointerId = null;
+  if (!drawing) return;
+  drawing = false;
+  scheduleClear();
+  let px = e ? e.clientX/W : 0;
+  let py = e ? e.clientY/H : 0;
+  send(2, px, py, 0, 0, 0);
+  co.textContent = "";
+}
+
+canvas.addEventListener("pointerup",(e)=>{
+  if(e.pointerType==="pen"){
+    e.preventDefault();
+    releasePen(e);
+  } else if (e.pointerType==="touch") {
+    if (!penEnabled) return;
+    blockPen(80);
+    touchState.pointers.delete(e.pointerId);
+    if (touchState.pointers.size === 0) finishTrackpadTouch();
+    else if (touchState.pointers.size === 1) resetTouchAnchors();
+  }
+});
+
+canvas.addEventListener("pointercancel",(e)=>{
+  if(e.pointerType==="pen") releasePen(e);
+  else if (e.pointerType==="touch") {
+    if (!penEnabled) return;
+    blockPen(80);
+    touchState.pointers.delete(e.pointerId);
+    if (touchState.pointers.size === 0) clearTouchState();
+  }
+});
+
+canvas.addEventListener("pointerleave",(e)=>{
+  if(e.pointerType==="pen") releasePen(e);
+  else if (e.pointerType==="touch") {
+    if (!penEnabled) return;
+    touchState.pointers.delete(e.pointerId);
+    if (touchState.pointers.size === 0) clearTouchState();
+  }
+});
+
+canvas.addEventListener("pointerout",(e)=>{
+  if(e.pointerType==="pen") releasePen(e);
+  else if (e.pointerType==="touch") {
+    if (!penEnabled) return;
+    touchState.pointers.delete(e.pointerId);
+    if (touchState.pointers.size === 0) clearTouchState();
+  }
+});
+
+canvas.addEventListener("touchstart",(e)=>{
+  if (penEnabled) return;
+  e.preventDefault();
+  let touches = e.touches;
+  if (touches.length === 1) beginTrackpadTouch(touches[0].clientX, touches[0].clientY);
+  else if (touches.length >= 2) {
+    touchState.tapPossible = false;
+    updateScrollTouches(touches);
+  }
+},{passive:false});
+
+canvas.addEventListener("touchmove",(e)=>{
+  if (penEnabled) return;
+  e.preventDefault();
+  let touches = e.touches;
+  if (touches.length === 1) updateTrackpadTouch(touches[0].clientX, touches[0].clientY);
+  else if (touches.length >= 2) {
+    touchState.tapPossible = false;
+    updateScrollTouches(touches);
+  }
+},{passive:false});
+
+canvas.addEventListener("touchend",(e)=>{
+  if (penEnabled) return;
+  e.preventDefault();
+  let touches = e.touches;
+  if (touches.length === 0) finishTrackpadTouch();
+  else if (touches.length === 1) beginTrackpadTouch(touches[0].clientX, touches[0].clientY);
+  else {
+    touchState.tapPossible = false;
+    updateScrollTouches(touches);
+  }
+},{passive:false});
+
+canvas.addEventListener("touchcancel",(e)=>{
+  if (penEnabled) return;
+  e.preventDefault();
+  clearTouchState();
+  sendReset();
+},{passive:false});
+
+document.addEventListener("touchmove",(e)=>e.preventDefault(),{passive:false});
+document.addEventListener("gesturestart",(e)=>e.preventDefault());
+document.addEventListener("gesturechange",(e)=>e.preventDefault());
+connect();
+})();
+</script>
+</body>
+</html>
